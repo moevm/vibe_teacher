@@ -47,6 +47,11 @@ MAX_UNIFIED_DIFF_BYTES = 8 * 1024 * 1024
 RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
 
 REVIEW_EVENT_BY_MODE = {"draft": "PENDING", "review": "COMMENT"}
+REVIEW_FORMAT_REMINDER = (
+    "ОБЯЗАТЕЛЬНО верни только валидный JSON-массив объектов с полями file, line и comment_text. "
+    "Не добавляй пояснения до или после массива, не оборачивай его в Markdown-блок. "
+    "Соблюдай правила исходной инструкции о содержимом ответа, в том числе при отсутствии замечаний."
+)
 
 # Сегменты веб-путей, по которым обрезаем «хвост» URL (…/owner/repo/src/branch/main)
 _TRAILING_MARKERS = {
@@ -88,7 +93,7 @@ class LLMError(Exception):
 
 
 class ReviewParseError(Exception):
-    """Ответ LLM не удалось разобрать как JSON-список замечаний."""
+    """Ответ LLM не соответствует формату JSON-списка замечаний."""
 
 
 def log(msg: str = "") -> None:
@@ -395,6 +400,13 @@ def parse_review_comments(answer: str) -> tuple[list[dict[str, Any]], list[str]]
         else:
             comments.append({"path": path.strip(), "body": text.strip(), "new_position": line})
     return comments, problems
+
+
+def validate_review_answer(answer: str) -> None:
+    """Проверяет формат ответа до его сохранения, сохраняя правила разбора review."""
+    comments, problems = parse_review_comments(answer)
+    if not comments and problems:
+        raise ReviewParseError(f"нет ни одной корректной записи: {problems[0]}")
 
 
 def _shorten(text: str | None, limit: int = 400) -> str:
@@ -1258,6 +1270,34 @@ class LLMClient:
             },
         ]
 
+    def ask_review_json(self, messages: list[dict[str, str]], *, label: str = "") -> str:
+        """Повторяет генерацию, если модель не соблюла формат JSON-списка замечаний."""
+        for attempt in range(self.retries):
+            # Не изменяем исходный промпт: первый запрос каждого PR должен быть таким же,
+            # а при нескольких повторах инструкция не должна накапливаться.
+            request_messages = messages
+            if attempt:
+                request_messages = [
+                    {**message, "content": f"{message['content']}\n\n{REVIEW_FORMAT_REMINDER}"}
+                    if message["role"] in ("system", "user")
+                    else message.copy()
+                    for message in messages
+                ]
+            answer = self.ask(request_messages, label=label)
+            try:
+                validate_review_answer(answer)
+            except ReviewParseError as exc:
+                if attempt + 1 >= self.retries:
+                    raise LLMError(f"некорректный формат ответа LLM после {self.retries} попыток: {exc}") from exc
+                log(
+                    f"    ! некорректный формат ответа LLM: {exc} — "
+                    f"повтор с уточнением промпта ({attempt + 2}/{self.retries})"
+                )
+                continue
+            return answer
+
+        raise LLMError("не удалось получить JSON-ответ модели")
+
     def ask(self, messages: list[dict[str, str]], *, label: str = "") -> str:
         payload_size = len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
         if payload_size > self.max_prompt_bytes:
@@ -1667,6 +1707,7 @@ class Orchestrator:
         )
         self.stats["prs_total"] = len(selected)
         review_mode = self._review_mode()
+        expect_review_json = bool(review_mode) or getattr(self.args, "expect_review_json", False)
 
         for position, pull in enumerate(selected, start=1):
             index = pull.get("number")
@@ -1721,6 +1762,13 @@ class Orchestrator:
                 self.stats["llm_skipped"] += 1
                 if review_mode:
                     self._publish_review(client, review_mode, index, sha, answer_path, json_path, pr_payload)
+                elif expect_review_json:
+                    try:
+                        with open(answer_path, encoding="utf-8") as fh:
+                            validate_review_answer(fh.read())
+                    except (OSError, ValueError, ReviewParseError) as exc:
+                        log(f"    ! некорректный сохранённый ответ LLM: {exc}. Используйте --force-llm")
+                        self.stats["failures"] += 1
                 continue
 
             try:
@@ -1732,7 +1780,8 @@ class Orchestrator:
 
             log(f"    · запрос к LLM ({self.args.model})…")
             try:
-                answer = llm.ask(
+                ask = llm.ask_review_json if expect_review_json else llm.ask
+                answer = ask(
                     llm.build_messages(system_prompt, pr_json_text),
                     label=f"PR #{index}",
                 )
@@ -1800,7 +1849,7 @@ class Orchestrator:
         try:
             comments, problems = parse_review_comments(answer)
         except ReviewParseError as exc:
-            log(f"    ! ответ LLM не разобран как JSON-список замечаний: {exc}")
+            log(f"    ! ответ LLM не разобран как JSON-список замечаний: {exc}. Используйте --force-llm")
             self.stats["failures"] += 1
             return
 
@@ -2116,6 +2165,14 @@ def build_parser() -> argparse.ArgumentParser:
     group = parser.add_argument_group("вывод")
     group.add_argument("--output-dir", default=".", help="Каталог для результатов (по умолчанию текущий)")
     group.add_argument("--no-stream", action="store_true", help="Не печатать ответ LLM в консоль по мере генерации")
+    group.add_argument(
+        "--expect-review-json",
+        action="store_true",
+        help=(
+            "Проверять формат JSON-списка замечаний и повторять генерацию при ошибке формата, даже без публикации. "
+            "С --post-review и --post-draft-review проверка включается автоматически"
+        ),
+    )
     group.add_argument("--refresh", action="store_true", help="Перекачать JSON даже если файл уже существует")
     group.add_argument("--force-llm", action="store_true", help="Повторить запрос к LLM даже если ответ уже есть")
     group.add_argument("--dry-run", action="store_true", help="Только показать список PR, ничего не записывать")
@@ -2128,7 +2185,9 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="СЕК",
         help=f"Ожидание ответа LLM (по умолчанию {DEFAULT_LLM_TIMEOUT})",
     )
-    tuning.add_argument("--llm-retries", type=int, default=3, help="Повторы запросов к LLM")
+    tuning.add_argument(
+        "--llm-retries", type=int, default=3, help="Число попыток LLM при сбоях запроса и отдельно при ошибках формата"
+    )
     tuning.add_argument(
         "--http-timeout", type=float, default=60.0, metavar="СЕК", help="Таймаут запросов к Forgejo (по умолчанию 60)"
     )

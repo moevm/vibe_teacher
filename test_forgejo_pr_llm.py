@@ -461,6 +461,95 @@ def test_llm_non_streaming_json_fallback():
 
 
 @responses.activate
+@pytest.mark.parametrize(
+    "invalid_answer",
+    [
+        "# Результат\n- Замечание",
+        "```json\n[]\n```",
+        '[{"file": "a.c"',
+        '{"file": "a.c", "line": 1, "comment_text": "x"}',
+        '[{"file": "a.c", "line": 0}]',
+        '["обычный текст"]',
+    ],
+)
+@pytest.mark.parametrize("streaming", [True, False])
+def test_llm_review_retries_invalid_format(invalid_answer, streaming, capsys):
+    valid_answer = '[{"file": "a.c", "line": 1, "comment_text": "x"}]'
+    for answer in (invalid_answer, valid_answer):
+        if streaming:
+            responses.add(responses.POST, LLM_URL, body=_sse(answer), content_type="text/event-stream")
+        else:
+            responses.add(responses.POST, LLM_URL, json={"choices": [{"message": {"content": answer}}]})
+
+    client = app.LLMClient(LLM_URL, "m", retries=3, show_stream=False)
+    messages = client.build_messages("Исходная инструкция", '{"pr_number": 3}')
+    original = [message.copy() for message in messages]
+    assert client.ask_review_json(messages) == valid_answer
+
+    first, second = [json.loads(call.request.body)["messages"] for call in responses.calls]
+    assert first == original == messages
+    for old, new in zip(original, second):
+        assert new["role"] == old["role"]
+        assert new["content"] == old["content"] + "\n\n" + app.REVIEW_FORMAT_REMINDER
+    assert "некорректный формат ответа LLM" in capsys.readouterr().err
+
+
+@responses.activate
+def test_llm_review_retry_reminder_does_not_accumulate_or_leak_to_next_pr():
+    for answer in ("Markdown", "{}", "[]", "[]"):
+        responses.add(responses.POST, LLM_URL, body=_sse(answer), content_type="text/event-stream")
+
+    client = app.LLMClient(LLM_URL, "m", retries=3, show_stream=False)
+    first_pr = client.build_messages("prompt", '{"pr_number": 3}')
+    next_pr = client.build_messages("prompt", '{"pr_number": 4}')
+
+    assert client.ask_review_json(first_pr) == "[]"
+    assert client.ask_review_json(next_pr) == "[]"
+    requests_messages = [json.loads(call.request.body)["messages"] for call in responses.calls]
+    assert requests_messages[0] == first_pr
+    assert requests_messages[1] == requests_messages[2]
+    assert requests_messages[3] == next_pr
+    assert app.REVIEW_FORMAT_REMINDER not in requests_messages[3][0]["content"]
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "[]",
+        '[{"file": "a.c", "line": "1", "comment_text": "x"}]',
+        '[{"file": "a.c", "line": 1, "comment_text": "x"}, {"file": "b.c"}]',
+    ],
+)
+def test_llm_review_accepts_valid_json_without_retry(answer):
+    # Как и при публикации, [] допустим, а некорректные записи
+    # в списке хотя бы с одним корректным замечанием можно пропустить.
+    responses.add(responses.POST, LLM_URL, body=_sse(answer), content_type="text/event-stream")
+    client = app.LLMClient(LLM_URL, "m", show_stream=False)
+    messages = client.build_messages("prompt", "{}")
+    assert client.ask_review_json(messages) == answer
+    assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_llm_review_retry_after_blocking_fallback():
+    seen: list[bool] = []
+
+    def callback(request):
+        stream = json.loads(request.body)["stream"]
+        seen.append(stream)
+        if stream:
+            return 400, {"Content-Type": "application/json"}, '{"error": "no stream"}'
+        answer = "Markdown" if len(seen) == 2 else "[]"
+        return 200, {"Content-Type": "application/json"}, json.dumps({"choices": [{"message": {"content": answer}}]})
+
+    responses.add_callback(responses.POST, LLM_URL, callback=callback)
+    client = app.LLMClient(LLM_URL, "m", retries=3, show_stream=False)
+    assert client.ask_review_json(client.build_messages("prompt", "{}")) == "[]"
+    assert seen == [True, False, True, False]
+
+
+@responses.activate
 def test_llm_falls_back_when_stream_rejected(monkeypatch):
     """Сервер, который не понимает stream:true, но отвечает на stream:false."""
     monkeypatch.setattr(app.time, "sleep", lambda *_: None)
@@ -2051,6 +2140,126 @@ def test_review_posted_after_fresh_llm_answer(tmp_path, prompt_file):
     assert len(_review_posts()) == 1
     assert len(json.loads(_review_posts()[0].request.body)["comments"]) == 2
     assert (out / f"review_3_{REVIEW_SHA}.json").exists()
+
+
+@responses.activate
+@pytest.mark.parametrize("flag", ["--post-review", "--post-draft-review", "--expect-review-json"])
+def test_review_format_retry_saves_only_valid_answer(tmp_path, prompt_file, flag):
+    out = tmp_path / "out"
+    _seed_review_run(out)
+    answer_path = out / f"answer_3_{REVIEW_SHA}.txt"
+    answer_path.unlink()
+    _mock_review_forgejo()
+    responses.add(responses.POST, LLM_URL, body=_sse("# Обзор\nЗамечания"), content_type="text/event-stream")
+    responses.add(responses.POST, LLM_URL, body=_sse(LLM_REVIEW_ANSWER), content_type="text/event-stream")
+    if flag != "--expect-review-json":
+        responses.add(responses.POST, REVIEWS_URL, json={"id": 44, "state": "COMMENT"})
+
+    assert app.main(_review_argv(prompt_file, out, flag, "--no-stream")) == 0
+    assert answer_path.read_text(encoding="utf-8") == LLM_REVIEW_ANSWER + "\n"
+    posts = [c.request.url for c in responses.calls if c.request.method == "POST"]
+    if flag == "--expect-review-json":
+        assert posts == [LLM_URL, LLM_URL]
+        assert not (out / f"review_3_{REVIEW_SHA}.json").exists()
+    else:
+        assert posts == [LLM_URL, LLM_URL, REVIEWS_URL]
+        assert (out / f"review_3_{REVIEW_SHA}.json").exists()
+
+
+@responses.activate
+def test_review_format_retry_preserves_no_findings_status_prompt(tmp_path, prompt_file):
+    status = "Автоматическая проверка завершена. Замечаний не обнаружено."
+    prompt = (
+        f"Если проверка завершена и проблем не найдено, верни статусный комментарий: {status}\n"
+        "Возвращай [] только если нет доступной строки для комментария."
+    )
+    with open(prompt_file, "w", encoding="utf-8") as fh:
+        fh.write(prompt)
+    out = tmp_path / "out"
+    _seed_review_run(out)
+    (out / f"answer_3_{REVIEW_SHA}.txt").unlink()
+    _mock_review_forgejo()
+    answer = json.dumps([{"file": REVIEW_FILE, "line": 18, "comment_text": status}], ensure_ascii=False)
+    responses.add(responses.POST, LLM_URL, body=_sse("# Обзор"), content_type="text/event-stream")
+    responses.add(responses.POST, LLM_URL, body=_sse(answer), content_type="text/event-stream")
+    responses.add(responses.POST, REVIEWS_URL, json={"id": 44, "state": "COMMENT"})
+
+    assert app.main(_review_argv(prompt_file, out, "--post-review", "--no-stream")) == 0
+    messages = [json.loads(call.request.body)["messages"] for call in responses.calls if call.request.url == LLM_URL]
+    assert messages[0][0]["content"] == prompt
+    assert messages[1][0]["content"] == prompt + "\n\n" + app.REVIEW_FORMAT_REMINDER
+    assert "Если замечаний нет, верни []." not in app.REVIEW_FORMAT_REMINDER
+    assert "Соблюдай правила исходной инструкции" in app.REVIEW_FORMAT_REMINDER
+    assert json.loads(_review_posts()[0].request.body)["comments"][0]["body"] == status
+
+
+@responses.activate
+@pytest.mark.parametrize("flag", ["--post-review", "--post-draft-review", "--expect-review-json"])
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_review_format_retry_exhausted_does_not_save_or_publish(tmp_path, prompt_file, capsys, flag, attempts):
+    out = tmp_path / "out"
+    _seed_review_run(out)
+    answer_path = out / f"answer_3_{REVIEW_SHA}.txt"
+    answer_path.unlink()
+    _mock_review_forgejo()
+    for _ in range(attempts):
+        responses.add(responses.POST, LLM_URL, body=_sse("# Обзор"), content_type="text/event-stream")
+
+    assert app.main(_review_argv(prompt_file, out, flag, "--llm-retries", str(attempts), "--no-stream")) == 1
+    assert not answer_path.exists()
+    assert (out / f"3_{REVIEW_SHA}.json").exists()
+    assert not (out / f"review_3_{REVIEW_SHA}.json").exists()
+    assert [c.request.url for c in responses.calls if c.request.method == "POST"] == [LLM_URL] * attempts
+    assert f"некорректный формат ответа LLM после {attempts} попыток" in capsys.readouterr().err
+
+
+@responses.activate
+def test_expect_review_json_rejects_invalid_cached_answer_without_force_llm(tmp_path, prompt_file, capsys):
+    out = tmp_path / "out"
+    _seed_review_run(out, answer="# Прежний ответ")
+    _mock_review_forgejo()
+
+    assert app.main(_review_argv(prompt_file, out, "--expect-review-json")) == 1
+    assert not any(c.request.url.startswith(LLM_URL) for c in responses.calls)
+    assert (out / f"answer_3_{REVIEW_SHA}.txt").read_text(encoding="utf-8") == "# Прежний ответ"
+    assert "Используйте --force-llm" in capsys.readouterr().err
+
+
+@responses.activate
+def test_review_format_retry_recovers_old_answer_with_force_llm(tmp_path, prompt_file):
+    out = tmp_path / "out"
+    _seed_review_run(out, answer="# Прежний ответ")
+    _mock_review_forgejo()
+    for answer in ("Markdown", "[]"):
+        responses.add(responses.POST, LLM_URL, body=_sse(answer), content_type="text/event-stream")
+
+    assert app.main(_review_argv(prompt_file, out, "--post-review", "--force-llm", "--no-stream")) == 0
+    assert (out / f"answer_3_{REVIEW_SHA}.txt").read_text(encoding="utf-8") == "[]\n"
+    assert _review_posts() == []
+
+
+@responses.activate
+def test_review_format_retry_failure_continues_with_next_pr(tmp_path, prompt_file):
+    out = tmp_path / "out"
+    _seed_review_run(out)
+    (out / f"answer_3_{REVIEW_SHA}.txt").unlink()
+    next_sha = "def456"
+    (out / f"4_{next_sha}.json").write_text(json.dumps({"pr_number": 4, "files": []}), encoding="utf-8")
+    pulls = [
+        {"number": number, "title": "lb3", "head": {"sha": sha}, "labels": [], "assignees": []}
+        for number, sha in [(4, next_sha), (3, REVIEW_SHA)]
+    ]
+    responses.add(responses.GET, f"{API}/repos/owner/repo", json={"full_name": "owner/repo"})
+    responses.add(responses.GET, f"{API}/repos/owner/repo/pulls", json=pulls)
+    for answer in ("Markdown", "Markdown", "Markdown", "[]"):
+        responses.add(responses.POST, LLM_URL, body=_sse(answer), content_type="text/event-stream")
+
+    assert app.main(_review_argv(prompt_file, out, "--post-review", "--no-stream")) == 1
+    assert not (out / f"answer_3_{REVIEW_SHA}.txt").exists()
+    assert (out / f"answer_4_{next_sha}.txt").read_text(encoding="utf-8") == "[]\n"
+    assert _review_posts() == []
+    messages = [json.loads(c.request.body)["messages"] for c in responses.calls if c.request.url == LLM_URL]
+    assert app.REVIEW_FORMAT_REMINDER not in messages[-1][0]["content"]
 
 
 @responses.activate
