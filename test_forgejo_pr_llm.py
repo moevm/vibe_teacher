@@ -558,13 +558,14 @@ def test_llm_falls_back_when_stream_rejected(monkeypatch):
     def callback(request):
         payload = json.loads(request.body)
         seen.append(bool(payload.get("stream")))
+        assert payload["chat_template_kwargs"] == {"enable_thinking": False}
         if payload.get("stream"):
             return (400, {"Content-Type": "application/json"}, '{"error": "no stream"}')
         body = {"choices": [{"message": {"content": "ok-nonstream"}}]}
         return (200, {"Content-Type": "application/json"}, json.dumps(body))
 
     responses.add_callback(responses.POST, LLM_URL, callback=callback)
-    client = app.LLMClient(LLM_URL, "m", timeout=30, retries=3, show_stream=False)
+    client = app.LLMClient(LLM_URL, "m", timeout=30, retries=3, show_stream=False, thinking_off=True)
     assert client.ask([{"role": "user", "content": "hi"}]) == "ok-nonstream"
     assert seen == [True, False]  # один стриминговый провал, затем обычный запрос
 
@@ -727,7 +728,8 @@ def test_skips_existing_answer_and_reuses_json(tmp_path, prompt_file):
 
 
 @responses.activate
-def test_full_run_writes_json_and_answer(tmp_path, prompt_file):
+@pytest.mark.parametrize("thinking_off", [False, True])
+def test_full_run_writes_json_and_answer(tmp_path, prompt_file, thinking_off):
     out = tmp_path / "out"
     sha = "cafe01"
     pull = {
@@ -766,11 +768,18 @@ def test_full_run_writes_json_and_answer(tmp_path, prompt_file):
             "needs-review",
             "--assignee",
             "alice",
+            *(["--thinking-off"] if thinking_off else []),
         ]
     )
     assert code == 0
     assert (out / f"3_{sha}.json").exists()
     assert (out / f"answer_3_{sha}.txt").read_text(encoding="utf-8").strip() == "LGTM"
+    llm_request = next(call.request for call in responses.calls if call.request.url == LLM_URL)
+    body = json.loads(llm_request.body)
+    if thinking_off:
+        assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    else:
+        assert "chat_template_kwargs" not in body
 
     snap = json.loads((out / f"3_{sha}.json").read_text(encoding="utf-8"))
     assert snap["pr_number"] == 3

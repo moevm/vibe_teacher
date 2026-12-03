@@ -1239,6 +1239,7 @@ class LLMClient:
         show_stream: bool = True,
         max_prompt_bytes: int = DEFAULT_MAX_PROMPT_BYTES,
         api_token: str | None = None,
+        thinking_off: bool = False,
     ) -> None:
         self.endpoint = endpoint
         self.model = model
@@ -1247,6 +1248,7 @@ class LLMClient:
         self.show_stream = show_stream
         self.max_prompt_bytes = max_prompt_bytes
         self.api_token = (api_token or "").strip() or None
+        self.thinking_off = thinking_off
         self.session = requests.Session()
         headers = {
             "Content-Type": "application/json",
@@ -1346,8 +1348,14 @@ class LLMClient:
 
     # -- реализация --------------------------------------------------------- #
 
+    def _request_body(self, messages: list[dict[str, str]], *, stream: bool) -> dict[str, Any]:
+        body: dict[str, Any] = {"model": self.model, "messages": messages, "stream": stream}
+        if self.thinking_off:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        return body
+
     def _ask_stream(self, messages: list[dict[str, str]], *, label: str = "") -> str:
-        body = {"model": self.model, "messages": messages, "stream": True}
+        body = self._request_body(messages, stream=True)
         started = time.monotonic()
         chunks: list[str] = []
         usage: dict[str, Any] | None = None
@@ -1447,7 +1455,7 @@ class LLMClient:
                 yield choice["text"]
 
     def _ask_blocking(self, messages: list[dict[str, str]]) -> str:
-        body = {"model": self.model, "messages": messages, "stream": False}
+        body = self._request_body(messages, stream=False)
         started = time.monotonic()
         stop_flag = threading.Event()
 
@@ -1693,6 +1701,7 @@ class Orchestrator:
             show_stream=not self.args.no_stream,
             max_prompt_bytes=self.args.max_prompt_bytes,
             api_token=getattr(self.args, "openai_api_token", None),
+            thinking_off=getattr(self.args, "thinking_off", False),
         )
 
         skip_resolved_by = self._skip_resolved_by()
@@ -2076,6 +2085,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Полный endpoint, напр. http://localhost:11434/v1/chat/completions",
     )
     parser.add_argument("--model", required=True, help="Имя модели для LLM endpoint")
+    parser.add_argument(
+        "--thinking-off",
+        action="store_true",
+        help="Запросить отключение thinking через chat_template_kwargs.enable_thinking=false",
+    )
     parser.add_argument(
         "--prompt-file", required=True, metavar="PATH", help="Файл с текстом промпта (статическая инструкция)"
     )
