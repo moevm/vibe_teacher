@@ -72,6 +72,7 @@ python3 forgejo_pr_llm.py https://forgejo.example.com/owner/repo \
 | `--token` | да* | `$FORGEJO_TOKEN` | Токен доступа |
 | `--llm-url` | да | — | **Полный** endpoint, напр. `http://localhost:11434/v1/chat/completions` |
 | `--model` | да | — | Имя модели на endpoint |
+| `--thinking-off` | нет | выкл. | Запросить отключение thinking через `chat_template_kwargs.enable_thinking=false` |
 | `--prompt-file` | да | — | Файл с текстом промпта |
 | `--label` | нет | все | Фильтр по меткам: список через запятую или повторный флаг; `-метка` исключает |
 | `--assignee` | нет | все | Только PR с этим assignee (логин) |
@@ -172,6 +173,14 @@ python3 forgejo_pr_llm.py https://forgejo.example.com/owner/repo \
 
 Токен Forgejo (`--token`) **никогда** не передаётся в LLM: это отдельные
 креденшелы, и они не смешиваются.
+
+### Режим thinking
+
+`--thinking-off` добавляет `"chat_template_kwargs": {"enable_thinking": false}`
+в тело каждого запроса к LLM. Эффект зависит от поддержки параметра сервером
+и моделью. Без флага действует режим по умолчанию на стороне сервера.
+Для повторной проверки PR с сохранённым ответом используйте `--force-llm`
+вместе с `--thinking-off`.
 
 ## Размещение замечаний в PR
 
