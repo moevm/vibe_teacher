@@ -1853,11 +1853,12 @@ def test_e2e_light_pr_does_not_crash_on_counts(tmp_path, prompt_file):
     responses.add(responses.GET, f"{API}/repos/owner/repo", json={"full_name": "owner/repo", "empty": False})
     responses.add(responses.GET, f"{API}/repos/owner/repo/pulls", json=[pull])
     responses.add(responses.GET, f"{API}/repos/owner/repo/pulls/54/commits", json=[])
-    responses.add(responses.GET, f"{API}/repos/owner/repo/pulls/54/files", json=[_file_entry()])
+    responses.add(responses.GET, f"{API}/repos/owner/repo/pulls/54/files", json=[_file_entry(), _file_entry(filename="report.PDF", patch="")],)
     responses.add(responses.GET, f"{API}/repos/owner/repo/issues/54/comments", json=[])
     responses.add(responses.GET, f"{API}/repos/owner/repo/pulls/54/reviews", json=[])
     responses.add(responses.GET, f"{API}/repos/owner/repo/issues/54/timeline", json=[])
-    responses.add(responses.GET, f"{API}/repos/owner/repo/pulls/54.diff", body="", content_type="text/plain")
+    report_diff = "diff --git a/report.PDF b/report.PDF\nGIT binary patch\nliteral 436083\n" + "X" * 436_083
+    responses.add(responses.GET, f"{API}/repos/owner/repo/pulls/54.diff", body=report_diff, content_type="text/plain")
     responses.add(responses.POST, LLM_URL, json={"choices": [{"message": {"content": "ok"}}]})
 
     code = app.main(
@@ -1883,9 +1884,17 @@ def test_e2e_light_pr_does_not_crash_on_counts(tmp_path, prompt_file):
 
     snap = json.loads(json_path.read_text(encoding="utf-8"))
     assert snap["mode"] == "light"
-    assert snap["counts"] == {"files": 1, "open_review_comments": 0}
+    assert snap["counts"] == {"files": 2, "open_review_comments": 0}
     # ключей полного режима в light-снимке нет — на них и падало
     assert "commits" not in snap["counts"]
+    assert snap["files"][1]["patch"] == report_diff
+    assert snap["files"][1]["patch_source"] == "unified_diff"
+
+    llm_request = next(call.request for call in responses.calls if call.request.url == LLM_URL)
+    review_input = json.loads(llm_request.body)["messages"][1]["content"]
+    sent = json.loads(review_input.split("```json\n", 1)[1].removesuffix("\n```"))
+    assert sent["files"] == snap["files"][:1]
+    assert sent["counts"] == {"files": 1, "open_review_comments": 0}
 
 
 @responses.activate
@@ -2056,6 +2065,71 @@ def _mock_review_forgejo(existing_reviews=()):
 
 def _review_posts():
     return [c for c in responses.calls if c.request.method == "POST" and c.request.url == REVIEWS_URL]
+
+
+@responses.activate
+@pytest.mark.parametrize("light", [True, False])
+def test_review_drops_documents_from_cached_snapshot_before_llm(tmp_path, prompt_file, capsys, light):
+    out = tmp_path / "out"
+    out.mkdir()
+    pdf_path, docx_path = "docs/Отчёт.PdF", "docs/handout.DoCx"
+    code = {"filename": REVIEW_FILE, "patch": "@@ -1 +1 @@\n-old\n+new\n"}
+    code_comment = {"path": REVIEW_FILE, "body": "комментарий к коду"}
+    comments = [
+        {"path": pdf_path, "diff_hunk": "PDF_COMMENT_DATA"},
+        {"path": docx_path, "diff_hunk": "DOCX_COMMENT_DATA"},
+        code_comment,
+    ]
+    comment_count = "open_review_comments" if light else "review_comments"
+    snapshot = {
+        "pr_number": 3,
+        "head_sha": REVIEW_SHA,
+        "files": [
+            {"filename": pdf_path, "patch": "PDF_PATCH_DATA" * 30_000},
+            code,
+            {"filename": docx_path, "content": {"text": "DOCX_CONTENT_DATA", "binary": True}},
+        ],
+        "review_comments": comments,
+        "counts": {"files": 3, comment_count: 3},
+    }
+    code_diff = f"diff --git a/{REVIEW_FILE} b/{REVIEW_FILE}\n{code['patch']}"
+    if light:
+        snapshot["mode"] = "light"
+    else:
+        snapshot["unified_diff"] = {
+            "text": (
+                f"diff --git a/{pdf_path} b/{pdf_path}\nGIT binary patch\nPDF_DIFF_DATA\n"
+                + code_diff
+                + 'diff --git "a/docs/extra report.pdf" "b/docs/extra report.pdf"\nGIT binary patch\nEXTRA_DIFF_DATA\n'
+            ),
+            "truncated": False,
+        }
+        snapshot["timeline"] = comments.copy()
+        snapshot["counts"]["timeline_events"] = 3
+
+    json_path = out / f"3_{REVIEW_SHA}.json"
+    original = json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8")
+    json_path.write_bytes(original)
+    _mock_review_forgejo()
+    responses.add(responses.POST, LLM_URL, json={"choices": [{"message": {"content": "[]"}}]})
+
+    assert app.main(_review_argv(prompt_file, out, "--expect-review-json")) == 0
+    assert json_path.read_bytes() == original
+    llm_request = next(call.request for call in responses.calls if call.request.url == LLM_URL)
+    review_input = json.loads(llm_request.body)["messages"][1]["content"]
+    sent = json.loads(review_input.split("```json\n", 1)[1].removesuffix("\n```"))
+    assert sent["files"] == [code]
+    assert sent["review_comments"] == [code_comment]
+    assert sent["counts"]["files"] == sent["counts"][comment_count] == 1
+    if not light:
+        assert sent["timeline"] == [code_comment]
+        assert sent["counts"]["timeline_events"] == 1
+        assert sent["unified_diff"] == {"text": code_diff, "truncated": False}
+    assert "PDF_PATCH_DATA" not in review_input
+    assert "DOCX_CONTENT_DATA" not in review_input
+    err = capsys.readouterr().err
+    assert f"исключён из запроса к LLM: {pdf_path!r}" in err
+    assert f"исключён из запроса к LLM: {docx_path!r}" in err
 
 
 @responses.activate

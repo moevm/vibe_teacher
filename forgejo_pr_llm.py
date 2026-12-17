@@ -43,6 +43,7 @@ DEFAULT_PAGE_SIZE = 50
 DEFAULT_MAX_FILE_BYTES = 512 * 1024
 DEFAULT_MAX_PROMPT_BYTES = 1024 * 1024
 MAX_UNIFIED_DIFF_BYTES = 8 * 1024 * 1024
+LLM_EXCLUDED_EXTENSIONS = (".pdf", ".docx")
 
 RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
 
@@ -356,6 +357,61 @@ def _key_from_diff_git(line: str) -> str | None:
     if not m:
         return None
     return m.group("b")
+
+
+def _excluded_from_llm(path: object) -> bool:
+    return isinstance(path, str) and path.lower().endswith(LLM_EXCLUDED_EXTENSIONS)
+
+
+def prepare_llm_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Убирает отчёты и их патчи из запроса, сохраняя исходный снимок PR."""
+    filtered = dict(snapshot)
+    original_counts = snapshot.get("counts")
+    counts = dict(original_counts) if isinstance(original_counts, dict) else {}
+    excluded_paths: set[str] = set()
+
+    for section, path_key, count_keys in (
+        ("files", "filename", ("files",)),
+        ("review_comments", "path", ("review_comments", "open_review_comments")),
+        ("timeline", "path", ("timeline_events",)),
+    ):
+        records = snapshot.get(section)
+        if not isinstance(records, list):
+            continue
+        retained = []
+        for record in records:
+            path = record.get(path_key) if isinstance(record, dict) else None
+            if _excluded_from_llm(path):
+                excluded_paths.add(path)
+            else:
+                retained.append(record)
+        if len(retained) != len(records):
+            filtered[section] = retained
+            for key in count_keys:
+                if key in counts:
+                    counts[key] = len(retained)
+
+    unified_diff = snapshot.get("unified_diff")
+    if isinstance(unified_diff, dict) and isinstance(unified_diff.get("text"), str):
+        diff_text = unified_diff["text"]
+        # Общий дифф в полном снимке содержит копии патчей. Сохраняем
+        # незатронутые фрагменты целиком, включая их заголовки.
+        retained_chunks = []
+        chunks = re.split(r"(?m)(?=^diff --git )", diff_text)
+        for chunk in chunks:
+            path = _key_from_diff_git(chunk.partition("\n")[0])
+            if _excluded_from_llm(path):
+                excluded_paths.add(path)
+            else:
+                retained_chunks.append(chunk)
+        if len(retained_chunks) != len(chunks):
+            filtered["unified_diff"] = {**unified_diff, "text": "".join(retained_chunks)}
+
+    if isinstance(original_counts, dict):
+        filtered["counts"] = counts
+    for path in sorted(excluded_paths):
+        log(f"    · исключён из запроса к LLM: {path!r}")
+    return filtered
 
 
 def _parse_line_number(value: Any) -> int | None:
@@ -1949,10 +2005,12 @@ class Orchestrator:
 
     @staticmethod
     def _load_pr_json(path: str, payload: dict[str, Any] | None) -> str:
-        if payload is not None:
-            return json.dumps(payload, ensure_ascii=False, indent=2)
-        with open(path, encoding="utf-8") as fh:
-            return fh.read()
+        if payload is None:
+            with open(path, encoding="utf-8") as fh:
+                payload = json.load(fh)
+        if not isinstance(payload, dict):
+            raise ValueError("снимок PR должен быть объектом JSON")
+        return json.dumps(prepare_llm_snapshot(payload), ensure_ascii=False, indent=2)
 
     def _print_summary(self) -> None:
         s = self.stats
