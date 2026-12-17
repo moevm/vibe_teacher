@@ -1853,7 +1853,11 @@ def test_e2e_light_pr_does_not_crash_on_counts(tmp_path, prompt_file):
     responses.add(responses.GET, f"{API}/repos/owner/repo", json={"full_name": "owner/repo", "empty": False})
     responses.add(responses.GET, f"{API}/repos/owner/repo/pulls", json=[pull])
     responses.add(responses.GET, f"{API}/repos/owner/repo/pulls/54/commits", json=[])
-    responses.add(responses.GET, f"{API}/repos/owner/repo/pulls/54/files", json=[_file_entry(), _file_entry(filename="report.PDF", patch="")],)
+    responses.add(
+        responses.GET,
+        f"{API}/repos/owner/repo/pulls/54/files",
+        json=[_file_entry(), _file_entry(filename="report.PDF", patch="")],
+    )
     responses.add(responses.GET, f"{API}/repos/owner/repo/issues/54/comments", json=[])
     responses.add(responses.GET, f"{API}/repos/owner/repo/pulls/54/reviews", json=[])
     responses.add(responses.GET, f"{API}/repos/owner/repo/issues/54/timeline", json=[])
