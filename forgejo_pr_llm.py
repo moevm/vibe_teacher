@@ -43,7 +43,7 @@ DEFAULT_PAGE_SIZE = 50
 DEFAULT_MAX_FILE_BYTES = 512 * 1024
 DEFAULT_MAX_PROMPT_BYTES = 1024 * 1024
 MAX_UNIFIED_DIFF_BYTES = 8 * 1024 * 1024
-LLM_EXCLUDED_EXTENSIONS = (".pdf", ".docx")
+BINARY_PATCH_MARKER = re.compile(r"(?m)^(?:GIT binary patch|Binary files .+ differ)\r?$")
 
 RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
 
@@ -359,16 +359,55 @@ def _key_from_diff_git(line: str) -> str | None:
     return m.group("b")
 
 
-def _excluded_from_llm(path: object) -> bool:
-    return isinstance(path, str) and path.lower().endswith(LLM_EXCLUDED_EXTENSIONS)
+def _file_extension(path: str) -> str:
+    return os.path.splitext(path)[1].lower()
 
 
-def prepare_llm_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Убирает отчёты и их патчи из запроса, сохраняя исходный снимок PR."""
+def _is_binary_patch(patch: object) -> bool:
+    return isinstance(patch, str) and ("\x00" in patch or BINARY_PATCH_MARKER.search(patch) is not None)
+
+
+def _has_binary_metadata(file: dict[str, Any]) -> bool:
+    content = file.get("content")
+    return (
+        file.get("binary") is True
+        or file.get("is_binary") is True
+        or (isinstance(content, dict) and content.get("binary") is True)
+    )
+
+
+def prepare_llm_snapshot(snapshot: dict[str, Any], allowed_formats: frozenset[str] = frozenset()) -> dict[str, Any]:
+    """Фильтрует бинарники в запросе, сохраняя исходный снимок PR."""
     filtered = dict(snapshot)
     original_counts = snapshot.get("counts")
     counts = dict(original_counts) if isinstance(original_counts, dict) else {}
+    binary_paths: set[str] = set()
     excluded_paths: set[str] = set()
+
+    files = snapshot.get("files")
+    if isinstance(files, list):
+        for file in files:
+            path = file.get("filename") if isinstance(file, dict) else None
+            if isinstance(path, str) and (_has_binary_metadata(file) or _is_binary_patch(file.get("patch"))):
+                binary_paths.add(path)
+
+    unified_diff = snapshot.get("unified_diff")
+    diff_chunks: list[tuple[str | None, str]] = []
+    if isinstance(unified_diff, dict) and isinstance(unified_diff.get("text"), str):
+        for chunk in re.split(r"(?m)(?=^diff --git )", unified_diff["text"]):
+            path = _key_from_diff_git(chunk.partition("\n")[0])
+            if path is not None and _is_binary_patch(chunk):
+                binary_paths.add(path)
+            diff_chunks.append((path, chunk))
+
+    def exclude(path: object) -> bool:
+        if not isinstance(path, str):
+            return False
+        ext = _file_extension(path)
+        if ext not in allowed_formats and (path in binary_paths or ext in BINARY_EXTENSIONS):
+            excluded_paths.add(path)
+            return True
+        return False
 
     for section, path_key, count_keys in (
         ("files", "filename", ("files",)),
@@ -381,9 +420,7 @@ def prepare_llm_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         retained = []
         for record in records:
             path = record.get(path_key) if isinstance(record, dict) else None
-            if _excluded_from_llm(path):
-                excluded_paths.add(path)
-            else:
+            if not exclude(path):
                 retained.append(record)
         if len(retained) != len(records):
             filtered[section] = retained
@@ -391,20 +428,10 @@ def prepare_llm_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
                 if key in counts:
                     counts[key] = len(retained)
 
-    unified_diff = snapshot.get("unified_diff")
-    if isinstance(unified_diff, dict) and isinstance(unified_diff.get("text"), str):
-        diff_text = unified_diff["text"]
-        # Общий дифф в полном снимке содержит копии патчей. Сохраняем
-        # незатронутые фрагменты целиком, включая их заголовки.
-        retained_chunks = []
-        chunks = re.split(r"(?m)(?=^diff --git )", diff_text)
-        for chunk in chunks:
-            path = _key_from_diff_git(chunk.partition("\n")[0])
-            if _excluded_from_llm(path):
-                excluded_paths.add(path)
-            else:
-                retained_chunks.append(chunk)
-        if len(retained_chunks) != len(chunks):
+    if isinstance(unified_diff, dict) and diff_chunks:
+        # Общий дифф дублирует патчи. Оставляем исходные заголовки и строки прочих файлов.
+        retained_chunks = [chunk for path, chunk in diff_chunks if not exclude(path)]
+        if len(retained_chunks) != len(diff_chunks):
             filtered["unified_diff"] = {**unified_diff, "text": "".join(retained_chunks)}
 
     if isinstance(original_counts, dict):
@@ -714,6 +741,9 @@ BINARY_EXTENSIONS = {
     ".ico",
     ".webp",
     ".tiff",
+    ".tif",
+    ".heic",
+    ".avif",
     ".psd",
     ".pdf",
     ".zip",
@@ -723,9 +753,16 @@ BINARY_EXTENSIONS = {
     ".7z",
     ".rar",
     ".tar",
+    ".tgz",
+    ".tbz2",
+    ".txz",
+    ".zst",
     ".jar",
     ".war",
     ".exe",
+    ".bin",
+    ".msi",
+    ".iso",
     ".dll",
     ".so",
     ".dylib",
@@ -749,6 +786,13 @@ BINARY_EXTENSIONS = {
     ".flac",
     ".doc",
     ".docx",
+    ".docm",
+    ".odt",
+    ".ott",
+    ".ods",
+    ".odp",
+    ".odg",
+    ".odf",
     ".xls",
     ".xlsx",
     ".ppt",
@@ -759,8 +803,7 @@ BINARY_EXTENSIONS = {
 
 
 def _looks_binary(path: str, data: bytes) -> bool:
-    ext = os.path.splitext(path)[1].lower()
-    if ext in BINARY_EXTENSIONS:
+    if _file_extension(path) in BINARY_EXTENSIONS:
         return True
     if b"\x00" in data[:8192]:
         return True
@@ -1062,17 +1105,18 @@ class PRCollector:
             if not patch and fname in diff_parts:
                 patch = diff_parts[fname]
                 patch_source = "unified_diff"
-            light_files.append(
-                {
-                    "filename": fname,
-                    "status": f.get("status"),
-                    "additions": f.get("additions"),
-                    "deletions": f.get("deletions"),
-                    "changes": f.get("changes"),
-                    "patch": patch,
-                    "patch_source": patch_source,
-                }
-            )
+            light_file = {
+                "filename": fname,
+                "status": f.get("status"),
+                "additions": f.get("additions"),
+                "deletions": f.get("deletions"),
+                "changes": f.get("changes"),
+                "patch": patch,
+                "patch_source": patch_source,
+            }
+            if _has_binary_metadata(f) or _is_binary_patch(diff_parts.get(fname)):
+                light_file["binary"] = True
+            light_files.append(light_file)
 
         # Оставляем только незакрытые (resolved_at is None) review-комментарии
         open_review_comments: list[dict[str, Any]] = []
@@ -2003,14 +2047,14 @@ class Orchestrator:
             raise ConfigError(f"Файл промпта пуст: {self.args.prompt_file}")
         return text
 
-    @staticmethod
-    def _load_pr_json(path: str, payload: dict[str, Any] | None) -> str:
+    def _load_pr_json(self, path: str, payload: dict[str, Any] | None) -> str:
         if payload is None:
             with open(path, encoding="utf-8") as fh:
                 payload = json.load(fh)
         if not isinstance(payload, dict):
             raise ValueError("снимок PR должен быть объектом JSON")
-        return json.dumps(prepare_llm_snapshot(payload), ensure_ascii=False, indent=2)
+        allowed_formats = getattr(self.args, "allow_binary_formats", frozenset())
+        return json.dumps(prepare_llm_snapshot(payload, allowed_formats), ensure_ascii=False, indent=2)
 
     def _print_summary(self) -> None:
         s = self.stats
@@ -2053,6 +2097,7 @@ _VALUE_FLAGS = {
     "--comment-filter",
     "--comments-skip-resolved-by",
     "--title-contains",
+    "--allow-binary-formats",
 }
 
 
@@ -2077,6 +2122,14 @@ def normalize_argv(argv: list[str]) -> list[str]:
         result.append(token)
         i += 1
     return result
+
+
+def parse_binary_formats(value: str) -> frozenset[str]:
+    """Разбирает список допустимых бинарных расширений."""
+    formats = [ext.strip().lower().removeprefix(".") for ext in value.split(",")]
+    if any(not re.fullmatch(r"[a-z0-9][a-z0-9_+-]*", ext) for ext in formats):
+        raise argparse.ArgumentTypeError("укажите расширения через запятую, например png,pdf")
+    return frozenset(f".{ext}" for ext in formats)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2134,6 +2187,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Полный endpoint, напр. http://localhost:11434/v1/chat/completions",
     )
     parser.add_argument("--model", required=True, help="Имя модели для LLM endpoint")
+    parser.add_argument(
+        "--allow-binary-formats",
+        type=parse_binary_formats,
+        default=frozenset(),
+        metavar="PNG,PDF",
+        help="Разрешить в запросе к LLM бинарные файлы с указанными расширениями через запятую (например png,pdf)",
+    )
     parser.add_argument(
         "--prompt-file", required=True, metavar="PATH", help="Файл с текстом промпта (статическая инструкция)"
     )
