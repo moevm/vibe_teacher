@@ -1853,11 +1853,27 @@ def test_e2e_light_pr_does_not_crash_on_counts(tmp_path, prompt_file):
     responses.add(responses.GET, f"{API}/repos/owner/repo", json={"full_name": "owner/repo", "empty": False})
     responses.add(responses.GET, f"{API}/repos/owner/repo/pulls", json=[pull])
     responses.add(responses.GET, f"{API}/repos/owner/repo/pulls/54/commits", json=[])
-    responses.add(responses.GET, f"{API}/repos/owner/repo/pulls/54/files", json=[_file_entry()])
+    responses.add(
+        responses.GET,
+        f"{API}/repos/owner/repo/pulls/54/files",
+        json=[
+            _file_entry(),
+            _file_entry(filename="report.PDF", patch=""),
+            {**_file_entry(filename="opaque.data"), "is_binary": True},
+            _file_entry(filename="payload", patch=""),
+        ],
+    )
     responses.add(responses.GET, f"{API}/repos/owner/repo/issues/54/comments", json=[])
     responses.add(responses.GET, f"{API}/repos/owner/repo/pulls/54/reviews", json=[])
     responses.add(responses.GET, f"{API}/repos/owner/repo/issues/54/timeline", json=[])
-    responses.add(responses.GET, f"{API}/repos/owner/repo/pulls/54.diff", body="", content_type="text/plain")
+    report_diff = "diff --git a/report.PDF b/report.PDF\nGIT binary patch\nliteral 436083\n" + "X" * 436_083 + "\n"
+    payload_diff = "diff --git a/payload b/payload\nBinary files a/payload and b/payload differ\n"
+    responses.add(
+        responses.GET,
+        f"{API}/repos/owner/repo/pulls/54.diff",
+        body=report_diff + payload_diff,
+        content_type="text/plain",
+    )
     responses.add(responses.POST, LLM_URL, json={"choices": [{"message": {"content": "ok"}}]})
 
     code = app.main(
@@ -1883,9 +1899,19 @@ def test_e2e_light_pr_does_not_crash_on_counts(tmp_path, prompt_file):
 
     snap = json.loads(json_path.read_text(encoding="utf-8"))
     assert snap["mode"] == "light"
-    assert snap["counts"] == {"files": 1, "open_review_comments": 0}
+    assert snap["counts"] == {"files": 4, "open_review_comments": 0}
     # ключей полного режима в light-снимке нет — на них и падало
     assert "commits" not in snap["counts"]
+    assert snap["files"][1]["patch"] == report_diff
+    assert snap["files"][1]["patch_source"] == "unified_diff"
+    assert snap["files"][2]["binary"] is True
+    assert snap["files"][3]["binary"] is True
+
+    llm_request = next(call.request for call in responses.calls if call.request.url == LLM_URL)
+    review_input = json.loads(llm_request.body)["messages"][1]["content"]
+    sent = json.loads(review_input.split("```json\n", 1)[1].removesuffix("\n```"))
+    assert sent["files"] == snap["files"][:1]
+    assert sent["counts"] == {"files": 1, "open_review_comments": 0}
 
 
 @responses.activate
@@ -2056,6 +2082,157 @@ def _mock_review_forgejo(existing_reviews=()):
 
 def _review_posts():
     return [c for c in responses.calls if c.request.method == "POST" and c.request.url == REVIEWS_URL]
+
+
+@responses.activate
+@pytest.mark.parametrize("light", [True, False])
+def test_review_drops_documents_from_cached_snapshot_before_llm(tmp_path, prompt_file, capsys, light):
+    out = tmp_path / "out"
+    out.mkdir()
+    pdf_path, docx_path = "docs/Отчёт.PdF", "docs/handout.DoCx"
+    code = {"filename": REVIEW_FILE, "patch": "@@ -1 +1 @@\n-old\n+new\n"}
+    code_comment = {"path": REVIEW_FILE, "body": "комментарий к коду"}
+    comments = [
+        {"path": pdf_path, "diff_hunk": "PDF_COMMENT_DATA"},
+        {"path": docx_path, "diff_hunk": "DOCX_COMMENT_DATA"},
+        code_comment,
+    ]
+    comment_count = "open_review_comments" if light else "review_comments"
+    snapshot = {
+        "pr_number": 3,
+        "head_sha": REVIEW_SHA,
+        "files": [
+            {"filename": pdf_path, "patch": "PDF_PATCH_DATA" * 30_000},
+            code,
+            {"filename": docx_path, "content": {"text": "DOCX_CONTENT_DATA", "binary": True}},
+        ],
+        "review_comments": comments,
+        "counts": {"files": 3, comment_count: 3},
+    }
+    code_diff = f"diff --git a/{REVIEW_FILE} b/{REVIEW_FILE}\n{code['patch']}"
+    if light:
+        snapshot["mode"] = "light"
+    else:
+        snapshot["unified_diff"] = {
+            "text": (
+                f"diff --git a/{pdf_path} b/{pdf_path}\nGIT binary patch\nPDF_DIFF_DATA\n"
+                + code_diff
+                + 'diff --git "a/docs/extra report.pdf" "b/docs/extra report.pdf"\nGIT binary patch\nEXTRA_DIFF_DATA\n'
+            ),
+            "truncated": False,
+        }
+        snapshot["timeline"] = comments.copy()
+        snapshot["counts"]["timeline_events"] = 3
+
+    json_path = out / f"3_{REVIEW_SHA}.json"
+    original = json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8")
+    json_path.write_bytes(original)
+    _mock_review_forgejo()
+    responses.add(responses.POST, LLM_URL, json={"choices": [{"message": {"content": "[]"}}]})
+
+    assert app.main(_review_argv(prompt_file, out, "--expect-review-json")) == 0
+    assert json_path.read_bytes() == original
+    llm_request = next(call.request for call in responses.calls if call.request.url == LLM_URL)
+    review_input = json.loads(llm_request.body)["messages"][1]["content"]
+    sent = json.loads(review_input.split("```json\n", 1)[1].removesuffix("\n```"))
+    assert sent["files"] == [code]
+    assert sent["review_comments"] == [code_comment]
+    assert sent["counts"]["files"] == sent["counts"][comment_count] == 1
+    if not light:
+        assert sent["timeline"] == [code_comment]
+        assert sent["counts"]["timeline_events"] == 1
+        assert sent["unified_diff"] == {"text": code_diff, "truncated": False}
+    assert "PDF_PATCH_DATA" not in review_input
+    assert "DOCX_CONTENT_DATA" not in review_input
+    err = capsys.readouterr().err
+    assert f"исключён из запроса к LLM: {pdf_path!r}" in err
+    assert f"исключён из запроса к LLM: {docx_path!r}" in err
+
+
+@responses.activate
+@pytest.mark.parametrize("allow_formats", [False, True])
+def test_review_binary_formats_allowlist_in_cached_light_snapshot(tmp_path, prompt_file, capsys, allow_formats):
+    out = tmp_path / "out"
+    out.mkdir()
+    files = [
+        {"filename": REVIEW_FILE, "patch": "@@ -1 +1 @@\n-old\n+GIT binary patch\n"},
+        {"filename": "report.PDF", "patch": "+PDF looks textual"},
+        {"filename": "figure.PNG", "patch": "GIT binary patch\nliteral 12\n"},
+        {"filename": "archive.ZIP", "patch": "+archive looks textual"},
+        {"filename": "report.ODT", "patch": "+report looks textual"},
+        {"filename": "report.doc", "patch": "+legacy report looks textual"},
+        {"filename": "opaque.data", "patch": "Binary files a/opaque.data and b/opaque.data differ\n"},
+        {"filename": "payload", "patch": "GIT binary patch\nliteral 20\n"},
+    ]
+    snapshot = {
+        "mode": "light",
+        "pr_number": 3,
+        "head_sha": REVIEW_SHA,
+        "files": files,
+        "review_comments": [{"path": item["filename"], "body": "комментарий"} for item in files],
+        "counts": {"files": len(files), "open_review_comments": len(files)},
+    }
+    json_path = out / f"3_{REVIEW_SHA}.json"
+    original = json.dumps(snapshot).encode()
+    json_path.write_bytes(original)
+    _mock_review_forgejo()
+    responses.add(responses.POST, LLM_URL, body=_sse("[]"), content_type="text/event-stream")
+
+    extra = ["--allow-binary-formats", "png,.PdF"] if allow_formats else []
+    assert app.main(_review_argv(prompt_file, out, "--expect-review-json", *extra)) == 0
+    request = next(call.request for call in responses.calls if call.request.url == LLM_URL)
+    text = json.loads(request.body)["messages"][1]["content"]
+    sent = json.loads(text.split("```json\n", 1)[1].removesuffix("\n```"))
+    expected_count = 3 if allow_formats else 1
+    assert sent["files"] == files[:expected_count]
+    assert sent["review_comments"] == snapshot["review_comments"][:expected_count]
+    assert sent["counts"] == {"files": expected_count, "open_review_comments": expected_count}
+    assert json_path.read_bytes() == original
+    log = capsys.readouterr().err
+    assert "исключён из запроса к LLM: 'opaque.data'" in log
+    assert "исключён из запроса к LLM: 'payload'" in log
+    assert ("исключён из запроса к LLM: 'figure.PNG'" in log) is not allow_formats
+
+
+@responses.activate
+def test_full_snapshot_excludes_binary_by_metadata_and_unified_diff(tmp_path, prompt_file):
+    out = tmp_path / "out"
+    out.mkdir()
+    code = {"filename": REVIEW_FILE, "patch": "@@ -1 +1 @@\n-old\n+new\n"}
+    code_diff = f"diff --git a/{REVIEW_FILE} b/{REVIEW_FILE}\n{code['patch']}"
+    metadata_file = {"filename": "unknown.data", "content": {"binary": True, "text": "BINARY_BASE64_CONTENT"}}
+    diff_file = {"filename": "unknown2.data", "patch": ""}
+    snapshot = {
+        "files": [code, metadata_file, diff_file],
+        "unified_diff": {
+            "text": (
+                "diff --git a/unknown.data b/unknown.data\n@@ -0,0 +1 @@\n+BINARY_TREATED_AS_TEXT\n"
+                + code_diff
+                + "diff --git a/unknown2.data b/unknown2.data\nBinary files a/unknown2.data and b/unknown2.data differ\n"
+            ),
+            "truncated": False,
+        },
+        "review_comments": [{"path": "unknown2.data", "diff_hunk": "BINARY_COMMENT"}],
+    }
+    (out / f"3_{REVIEW_SHA}.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    _mock_review_forgejo()
+    responses.add(responses.POST, LLM_URL, json={"choices": [{"message": {"content": "[]"}}]})
+
+    assert app.main(_review_argv(prompt_file, out)) == 0
+    request = next(call.request for call in responses.calls if call.request.url == LLM_URL)
+    text = json.loads(request.body)["messages"][1]["content"]
+    sent = json.loads(text.split("```json\n", 1)[1].removesuffix("\n```"))
+    assert sent["files"] == [code]
+    assert sent["unified_diff"] == {"text": code_diff, "truncated": False}
+    assert sent["review_comments"] == []
+
+
+@pytest.mark.parametrize("invalid", ["", "*", "png,,pdf", "docs/pdf", "png pdf"])
+def test_cli_rejects_invalid_binary_formats(prompt_file, tmp_path, invalid, capsys):
+    with pytest.raises(SystemExit) as exc:
+        app.main(_review_argv(prompt_file, tmp_path, f"--allow-binary-formats={invalid}"))
+    assert exc.value.code == 2
+    assert "укажите расширения через запятую" in capsys.readouterr().err
 
 
 @responses.activate
